@@ -7,6 +7,13 @@
     queued --start--> printing --卡纸--> jammed --确认停稳--> stopped
     stopped --换机派续单--> printing（备机从首张未完整出纸处续印）
     printing --最后一张完整出纸--> completed
+
+插单（急件占机）：
+    printing（当前张未出正面）--插单--> 原单 paused（同机暂停）
+        + 急件 queued --同机 urgent 段--> printing（急件占机）
+    急件完整出纸，或卡纸后确认停稳：
+        急件让出机台，原单同机新建 resume 段，从首张未出纸处续印
+    急件停稳后仍可按原流程换机（continuation 段派到另一台机）。
 """
 
 from __future__ import annotations
@@ -25,15 +32,19 @@ STATUS_LABELS = {
     "ready": "已入队",
     "queued": "排队中",
     "printing": "打印中",
+    "paused": "插单暂停",
     "jammed": "卡纸待停稳",
     "stopped": "已停稳待换机",
     "completed": "已完成",
     "active": "打印中",
+    "paused_seg": "插单暂停",
     "complete": "完整出纸",
     "scrapped": "作废",
     "in_progress": "出纸中",
     "initial": "初始派单",
     "continuation": "换机续单",
+    "urgent": "急件占机",
+    "resume": "插单续印",
 }
 
 
@@ -100,6 +111,62 @@ def _printer_is_free(conn: sqlite3.Connection, printer_id: str) -> bool:
     return row is None
 
 
+def _paused_segment_on_printer(
+    conn: sqlite3.Connection, printer_id: str
+) -> Optional[sqlite3.Row]:
+    """该台机上被插单暂停、等待机台交回的原单段。"""
+    return conn.execute(
+        "SELECT * FROM print_segments WHERE printer_id = ? AND status = 'paused' "
+        "ORDER BY id DESC LIMIT 1",
+        (printer_id,),
+    ).fetchone()
+
+
+def _resume_interrupted_job(
+    conn: sqlite3.Connection, urgent_segment: sqlite3.Row
+) -> None:
+    """急件让出机台（印完或卡纸停稳）后，把机台交还原单：
+    原单新建 resume 段，从首张未完整出纸处续印，已完成纸张保持不变。
+    与触发操作处于同一事务。"""
+    paused = conn.execute(
+        "SELECT * FROM print_segments WHERE id = ?",
+        (urgent_segment["interrupts"],),
+    ).fetchone()
+    if paused is None or paused["status"] != "paused":
+        return
+    original_job = _get_job(conn, paused["job_id"])
+    next_sheet = original_job["next_sheet"]
+    if next_sheet > original_job["total_sheets"]:
+        # 理论上不会发生：原单是在未出正面时被暂停的，至少还剩一张。
+        raise ServiceError("原单没有待续印的纸张")
+    ts = now_iso()
+    cur = conn.execute(
+        """
+        INSERT INTO print_segments(job_id, printer_id, kind, start_sheet,
+                                   status, interrupts, created_at, note)
+        VALUES (?, ?, 'resume', ?, 'active', ?, ?, ?)
+        """,
+        (
+            original_job["id"],
+            urgent_segment["printer_id"],
+            next_sheet,
+            paused["id"],
+            ts,
+            "急件结束，机台交还原单续印",
+        ),
+    )
+    resume_seg = _require(conn, "SELECT * FROM print_segments WHERE id = ?", (cur.lastrowid,))
+    conn.execute(
+        "UPDATE print_segments SET status = 'completed', ended_at = ?, "
+        "note = COALESCE(note, '') || ? WHERE id = ?",
+        (ts, "；机台已交还原单", paused["id"]),
+    )
+    conn.execute(
+        "UPDATE jobs SET status = 'printing' WHERE id = ?", (original_job["id"],)
+    )
+    _new_attempt(conn, _get_job(conn, original_job["id"]), resume_seg, next_sheet)
+
+
 def _require_printer(conn: sqlite3.Connection, printer_id: str) -> sqlite3.Row:
     return _require(conn, "SELECT * FROM printers WHERE id = ?", (printer_id,))
 
@@ -146,6 +213,9 @@ def _advance_after_sheet(conn: sqlite3.Connection, job_id: int) -> sqlite3.Row:
             "UPDATE print_segments SET status = 'completed', ended_at = ? WHERE id = ?",
             (ts, segment["id"]),
         )
+        # 急件印完：同事务把机台交回被它暂停的原单，从首张未出纸处续印。
+        if segment["kind"] == "urgent" and segment["interrupts"] is not None:
+            _resume_interrupted_job(conn, segment)
     else:
         conn.execute("UPDATE jobs SET next_sheet = ? WHERE id = ?", (next_sheet, job_id))
         _new_attempt(conn, _get_job(conn, job_id), segment, next_sheet)
@@ -275,6 +345,101 @@ def start_job(db_path: str, job_id: int, printer_id: str) -> dict[str, Any]:
         return _serialize_job(conn, _get_job(conn, job_id))
 
 
+def insert_urgent_job(
+    db_path: str, printer_id: str, urgent_job_id: int
+) -> dict[str, Any]:
+    """机台卡插单：把一份排队中的急件插到这台机上，暂停当前原单。
+
+    只有原单当前张还没出正面时允许插单；任一条校验不通过都不改动两单。
+    原单暂停与急件占机在同一事务内同时生效。
+    """
+    with db.transaction(db_path) as conn:
+        _require_printer(conn, printer_id)
+        urgent_job = _get_job(conn, urgent_job_id)
+        if urgent_job["status"] != "queued":
+            raise ServiceError(
+                "只能选择排队中的作业作为急件", code="urgent_not_queued"
+            )
+
+        segment = conn.execute(
+            "SELECT * FROM print_segments WHERE printer_id = ? AND status = 'active' "
+            "ORDER BY id DESC LIMIT 1",
+            (printer_id,),
+        ).fetchone()
+        if segment is None:
+            raise ServiceError(
+                "这台机当前没有正在打印的原单，无法插单", code="no_active_job"
+            )
+        if segment["kind"] == "urgent":
+            raise ServiceError(
+                "急件占机期间不能再插单", code="already_urgent"
+            )
+        if segment["job_id"] == urgent_job_id:
+            raise ServiceError("急件不能与原单是同一份作业", code="same_job")
+
+        original_job = _get_job(conn, segment["job_id"])
+        if original_job["status"] != "printing":
+            raise ServiceError("原单当前不在打印中，无法插单")
+        attempt = _in_progress_attempt(conn, original_job["id"])
+        if attempt is None:
+            raise ServiceError("原单当前没有待出纸的纸张，无法插单")
+        if attempt["front_printed"]:
+            # 已出正面：先印完这张，本次请求不改动两单。
+            raise ServiceError(
+                "原单当前张已出正面，请先印完这张再插单",
+                code="front_already_printed",
+            )
+
+        ts = now_iso()
+        # 1) 原单：未出正面的半张作废，作业与打印段一起暂停。
+        conn.execute(
+            """
+            UPDATE sheet_attempts
+               SET status = 'scrapped', scrap_reason = '插单暂停，该张未出正面，续印重印两面',
+                   ended_at = ?
+             WHERE id = ?
+            """,
+            (ts, attempt["id"]),
+        )
+        conn.execute(
+            "UPDATE print_segments SET status = 'paused', ended_at = ?, "
+            "note = ? WHERE id = ?",
+            (ts, "急件插单，原单暂停，等待机台交回", segment["id"]),
+        )
+        conn.execute(
+            "UPDATE jobs SET status = 'paused' WHERE id = ?", (original_job["id"],)
+        )
+
+        # 2) 急件：同机占机，与原单暂停同时生效。
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO print_segments(job_id, printer_id, kind, start_sheet,
+                                           status, interrupts, created_at, note)
+                VALUES (?, ?, 'urgent', 1, 'active', ?, ?, ?)
+                """,
+                (
+                    urgent_job_id,
+                    printer_id,
+                    segment["id"],
+                    ts,
+                    "急件插单占机，原单暂停",
+                ),
+            )
+        except sqlite3.IntegrityError:
+            # 并发下机台已被别的请求占用（含另一台机已开打这份急件），
+            # 事务回滚，两单都不改动。
+            raise ServiceError("机台状态已变化，插单失败", code="printer_busy")
+        urgent_seg = _require(conn, "SELECT * FROM print_segments WHERE id = ?", (cur.lastrowid,))
+        conn.execute(
+            "UPDATE jobs SET status = 'printing', started_at = COALESCE(started_at, ?) "
+            "WHERE id = ?",
+            (ts, urgent_job_id),
+        )
+        _new_attempt(conn, _get_job(conn, urgent_job_id), urgent_seg, 1)
+        return _serialize_job(conn, _get_job(conn, urgent_job_id))
+
+
 def print_side(
     db_path: str,
     job_id: int,
@@ -360,7 +525,7 @@ def report_jam(db_path: str, job_id: int) -> dict[str, Any]:
             )
         conn.execute(
             "UPDATE print_segments SET status = 'jammed', ended_at = ?, note = ? WHERE id = ?",
-            ("卡纸，等待原机停稳", ts, segment["id"]),
+            (ts, "卡纸，等待原机停稳", segment["id"]),
         )
         conn.execute("UPDATE jobs SET status = 'jammed' WHERE id = ?", (job_id,))
         return _serialize_job(conn, _get_job(conn, job_id))
@@ -388,6 +553,10 @@ def confirm_stopped(db_path: str, job_id: int) -> dict[str, Any]:
             ("已确认停稳，待换机续印", ts, segment["id"]),
         )
         conn.execute("UPDATE jobs SET status = 'stopped' WHERE id = ?", (job_id,))
+        # 急件卡纸停稳：机台直接交还原单续印；急件本身保持“已停稳待换机”，
+        # 仍可按原流程换机派续单。
+        if segment["kind"] == "urgent" and segment["interrupts"] is not None:
+            _resume_interrupted_job(conn, segment)
         return _serialize_job(conn, _get_job(conn, job_id))
 
 
@@ -399,17 +568,26 @@ def switch_job(
         job = _get_job(conn, job_id)
         if job["status"] == "completed":
             raise ServiceError("作业已经完成")
+        if job["status"] == "paused":
+            raise ServiceError(
+                "作业因急件插单暂停中，机台会在急件结束后自动交回",
+                code="job_paused",
+            )
         latest = _current_segment(conn, job_id)
         if latest is None:
             raise ServiceError("作业尚未开始打印")
 
         if latest["status"] == "jammed":
             raise ServiceError("原机尚未确认停稳，不能派续单", code="not_stopped")
-        if latest["status"] == "active" and latest["kind"] == "initial":
+        if latest["status"] == "active" and latest["kind"] in ("initial", "resume"):
             raise ServiceError("当前作业无需换机")
         if latest["status"] == "active":
             # 续单已经在打印，重复换机请求直接返回，不再派第二份。
             return _serialize_job(conn, job)
+        if latest["status"] == "paused":
+            raise ServiceError(
+                "打印段因急件插单暂停中，不能换机", code="segment_paused"
+            )
         if latest["status"] == "stopped" and job["status"] != "stopped":
             raise ServiceError("作业状态与打印段不一致")
 
@@ -543,11 +721,14 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
         "AND status IN ('active', 'jammed') ORDER BY id DESC LIMIT 1",
         (printer["id"],),
     ).fetchone()
+    paused = _paused_segment_on_printer(conn, printer["id"])
     out = _row(printer)
     out["job_id"] = None
     out["job_title"] = None
     out["segment_id"] = None
     out["segment_status"] = None
+    out["mode"] = None
+    out["paused_job"] = None
     if seg is None:
         out["state"] = "idle"
     else:
@@ -556,10 +737,12 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
             "SELECT title FROM documents WHERE id = ?", (job["document_id"],)
         ).fetchone()
         out["state"] = "printing" if seg["status"] == "active" else "jammed"
+        out["mode"] = "urgent" if seg["kind"] == "urgent" else "normal"
         out["job_id"] = seg["job_id"]
         out["job_title"] = doc["title"] if doc else ""
         out["segment_id"] = seg["id"]
         out["segment_status"] = seg["status"]
+        out["segment_kind"] = seg["kind"]
         out["next_sheet"] = job["next_sheet"]
         out["total_sheets"] = job["total_sheets"]
         attempt = _in_progress_attempt(conn, seg["job_id"])
@@ -567,6 +750,21 @@ def _printer_dict(conn: sqlite3.Connection, printer: sqlite3.Row) -> dict[str, A
             out["attempt"] = _attempt_dict(conn, attempt)
         else:
             out["attempt"] = None
+    if paused is not None:
+        pjob = conn.execute("SELECT * FROM jobs WHERE id = ?", (paused["job_id"],)).fetchone()
+        pdoc = conn.execute(
+            "SELECT title FROM documents WHERE id = ?", (pjob["document_id"],)
+        ).fetchone()
+        out["paused_job"] = {
+            "job_id": paused["job_id"],
+            "title": pdoc["title"] if pdoc else "",
+            "next_sheet": pjob["next_sheet"],
+            "total_sheets": pjob["total_sheets"],
+            "printed_sheets": conn.execute(
+                "SELECT COUNT(*) FROM sheet_attempts WHERE job_id = ? AND status = 'complete'",
+                (paused["job_id"],),
+            ).fetchone()[0],
+        }
     return out
 
 

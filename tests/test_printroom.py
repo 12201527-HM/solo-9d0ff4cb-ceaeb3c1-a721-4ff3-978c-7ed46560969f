@@ -497,6 +497,389 @@ class ConcurrencyTests(BaseCase):
         self.assertEqual(body["code"], "printer_busy")
 
 
+class InsertUrgentTests(BaseCase):
+    """急件插单：原单暂停/急件占机同时生效，结束后自动交回。"""
+
+    def _two_jobs(self, orig_pages=6, urgent_pages=2):
+        original = self.finalize(self.make_doc("长单", orig_pages))["id"]
+        urgent = self.finalize(self.make_doc("急件", urgent_pages))["id"]
+        return original, urgent
+
+    def _insert(self, printer_id, urgent_id):
+        return self.srv.post(f"/api/printers/{printer_id}/insert", {"urgent_job_id": urgent_id})
+
+    def test_insert_before_front_pauses_original_and_occupies_printer(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        # 原单第 1 张尚未出正面，允许插单
+        code, job = self._insert("P1", urgent)
+        self.assertEqual(code, 200, job)
+        self.assertEqual(job["status"], "printing")
+        self.assertEqual(job["current_sheet"], 1)
+        self.assertTrue(any(s["kind"] == "urgent" for s in job["segments"]))
+
+        original_job = self.job(original)
+        self.assertEqual(original_job["status"], "paused")
+        self.assertEqual(original_job["next_sheet"], 1)
+        self.assertEqual(original_job["printed_sheets"], 0)
+        # 未出正面的半张留下作废记录，续印时整张重印两面
+        scrapped = [r for r in original_job["records"] if r["status"] == "scrapped"]
+        self.assertEqual(len(scrapped), 1)
+        self.assertEqual(scrapped[0]["sheet_no"], 1)
+        self.assertFalse(scrapped[0]["front_printed"])
+
+        p1 = self.printer("P1")
+        self.assertEqual(p1["state"], "printing")
+        self.assertEqual(p1["mode"], "urgent")
+        self.assertEqual(p1["job_id"], urgent)
+        self.assertEqual(p1["paused_job"]["job_id"], original)
+        self.assertEqual(p1["paused_job"]["next_sheet"], 1)
+
+    def test_insert_rejected_after_front_printed_and_both_jobs_unchanged(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        self.print_side(original, "front", 1)
+
+        code, body = self._insert("P1", urgent)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "front_already_printed")
+        # 两单都不改动：原单继续打印中，急件仍排队
+        self.assertEqual(self.job(original)["status"], "printing")
+        self.assertEqual(self.job(urgent)["status"], "queued")
+        self.assertEqual(self.printer("P1")["job_id"], original)
+        self.assertIsNone(self.printer("P1")["paused_job"])
+
+        # 把这张印完（出背面）后，下一张未出正面即可插单
+        self.print_side(original, "back", 1)
+        code, _ = self._insert("P1", urgent)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.job(original)["status"], "paused")
+
+    def test_urgent_completion_returns_printer_and_resumes_from_first_unprinted_sheet(self):
+        original, urgent = self._two_jobs(orig_pages=6, urgent_pages=2)
+        self.start(original, "P1")
+        self.print_sheet(original, 1)  # 第 1 张已完整出纸
+        self._insert("P1", urgent)     # 第 2 张未出正面，插单
+
+        # 急件一张纸完整出纸后自动完成，机台交还原单
+        urgent_job = self.print_sheet(urgent, 1)
+        self.assertEqual(urgent_job["status"], "completed")
+
+        p1 = self.state()
+        printer = next(p for p in p1["printers"] if p["id"] == "P1")
+        self.assertEqual(printer["state"], "printing")
+        self.assertEqual(printer["mode"], "normal")
+        self.assertEqual(printer["job_id"], original)
+        self.assertIsNone(printer["paused_job"])
+
+        original_job = self.job(original)
+        self.assertEqual(original_job["status"], "printing")
+        self.assertEqual(original_job["printed_sheets"], 1, "已完整出纸的纸张保留")
+        self.assertEqual(original_job["current_sheet"], 2, "从首张未出纸处续印")
+        kinds = [s["kind"] for s in original_job["segments"]]
+        self.assertEqual(kinds, ["initial", "resume"])
+        resume = [s for s in original_job["segments"] if s["kind"] == "resume"][0]
+        self.assertEqual(resume["printer_id"], "P1")
+        self.assertEqual(resume["start_sheet"], 2)
+
+        # 续印必须重出正面（半张已作废）
+        code, body = self.print_side(original, "back", 2)
+        self.assertEqual(code, 409, body)
+        job = self.print_sheet(original, 2)
+        self.assertEqual(job["printed_sheets"], 2)
+        job = self.print_sheet(original, 3)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["printed_sheets"], 3)
+
+    def test_urgent_jam_stop_returns_printer_and_urgent_can_switch_afterwards(self):
+        original, urgent = self._two_jobs(orig_pages=4, urgent_pages=4)
+        self.start(original, "P1")
+        self._insert("P1", urgent)
+
+        # 急件第 1 张出正面后卡纸
+        self.print_side(urgent, "front", 1)
+        code, jammed = self.srv.post(f"/api/jobs/{urgent}/jam")
+        self.assertEqual(code, 200, jammed)
+        # 停稳前机台仍被急件占着，原单依旧暂停
+        self.assertEqual(self.printer("P1")["state"], "jammed")
+        self.assertEqual(self.job(original)["status"], "paused")
+
+        # 确认停稳：急件进入待换机，机台同事务直接交还原单
+        code, stopped = self.srv.post(f"/api/jobs/{urgent}/stop")
+        self.assertEqual(code, 200, stopped)
+        self.assertEqual(stopped["status"], "stopped")
+        p1 = self.printer("P1")
+        self.assertEqual(p1["state"], "printing")
+        self.assertEqual(p1["job_id"], original)
+        self.assertIsNone(p1["paused_job"])
+        self.assertEqual(self.job(original)["status"], "printing")
+        self.assertEqual(self.job(original)["current_sheet"], 1)
+
+        # 停稳的急件仍可按原流程换机到另一台
+        code, switched = self.srv.post(f"/api/jobs/{urgent}/switch", {})
+        self.assertEqual(code, 200, switched)
+        self.assertEqual(self.printer("P2")["job_id"], urgent)
+        self.print_sheet(urgent, 1)
+        self.print_sheet(urgent, 2)
+        self.assertEqual(self.job(urgent)["status"], "completed")
+        # 急件在 P2 完成，不影响 P1 上的原单
+        self.assertEqual(self.printer("P1")["job_id"], original)
+
+        # 原单照常印完
+        self.print_sheet(original, 1)
+        self.print_sheet(original, 2)
+        self.assertEqual(self.job(original)["status"], "completed")
+
+    def test_cannot_insert_while_urgent_occupying_printer(self):
+        original, urgent = self._two_jobs()
+        third = self.finalize(self.make_doc("第三份", 2))["id"]
+        self.start(original, "P1")
+        self._insert("P1", urgent)
+        # 急件占机时再插单被拒
+        code, body = self._insert("P1", third)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "already_urgent")
+        self.assertEqual(self.job(third)["status"], "queued")
+        self.assertEqual(self.job(original)["status"], "paused")
+
+    def test_insert_requires_queued_urgent_and_active_printer(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        self.start(urgent, "P2")
+        # 急件已在另一台机开打：插单失败，两单不改动
+        code, body = self._insert("P1", urgent)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "urgent_not_queued")
+        self.assertEqual(self.job(original)["status"], "printing")
+        self.assertEqual(self.job(urgent)["status"], "printing")
+
+        # 让 P2 上的急件卡纸停稳，P2 随之空闲，空闲机台不能插单
+        self.srv.post(f"/api/jobs/{urgent}/jam")
+        self.srv.post(f"/api/jobs/{urgent}/stop")
+        queued = self.finalize(self.make_doc("排队单", 2))["id"]
+        code, body = self._insert("P2", queued)
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "no_active_job")
+        self.assertEqual(self.job(queued)["status"], "queued")
+
+    def test_concurrent_inserts_only_one_wins(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        results = []
+        lock = threading.Lock()
+
+        def worker():
+            code, body = self._insert("P1", urgent)
+            with lock:
+                results.append((code, body))
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        # 只有一个请求成功，其余失败，且两单状态一致
+        successes = [c for c, _ in results if c == 200]
+        self.assertEqual(len(successes), 1, results)
+        self.assertEqual(self.job(original)["status"], "paused")
+        self.assertEqual(self.job(urgent)["status"], "printing")
+        urgent_segs = [s for s in self.job(urgent)["segments"] if s["kind"] == "urgent"]
+        self.assertEqual(len(urgent_segs), 1)
+
+    def test_insert_and_front_printing_interleave_race(self):
+        """插单与出正面交错：先出正面则插单失败，先插单则出正面落到急件上。"""
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+
+        # 路径 A：先出正面成功，插单必败且两单不变
+        code, _ = self.print_side(original, "front", 1)
+        self.assertEqual(code, 200)
+        code, body = self._insert("P1", urgent)
+        self.assertEqual(code, 409)
+        self.assertEqual(body["code"], "front_already_printed")
+        self.assertEqual(self.job(urgent)["status"], "queued")
+
+    def test_paused_original_blocks_other_operations(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        self._insert("P1", urgent)
+
+        # 暂停的原单不能出纸、不能换机、不能重新开始
+        code, body = self.print_side(original, "front", 1)
+        self.assertEqual(code, 409, body)
+        code, body = self.srv.post(f"/api/jobs/{original}/switch", {})
+        self.assertEqual(code, 409, body)
+        self.assertEqual(body["code"], "job_paused")
+        code, body = self.srv.post(f"/api/jobs/{original}/start", {"printer_id": "P2"})
+        self.assertEqual(code, 409, body)
+
+    def test_odd_page_urgent_completion_resumes_original(self):
+        original, urgent = self._two_jobs(orig_pages=4, urgent_pages=1)
+        self.start(original, "P1")
+        self._insert("P1", urgent)
+        # 单页急件：只出正面即完成
+        code, job = self.print_side(urgent, "front", 1)
+        self.assertEqual(code, 200, job)
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(self.printer("P1")["job_id"], original)
+        self.assertEqual(self.job(original)["current_sheet"], 1)
+
+    def test_insert_arrangement_survives_restart(self):
+        original, urgent = self._two_jobs()
+        self.start(original, "P1")
+        self.print_sheet(original, 1)
+        self._insert("P1", urgent)
+        self.print_side(urgent, "front", 1)
+
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+
+        state = self.state()
+        p1 = next(p for p in state["printers"] if p["id"] == "P1")
+        self.assertEqual(p1["job_id"], urgent)
+        self.assertEqual(p1["mode"], "urgent")
+        self.assertEqual(p1["paused_job"]["job_id"], original)
+        restored_orig = next(j for j in state["jobs"] if j["id"] == original)
+        self.assertEqual(restored_orig["status"], "paused")
+        self.assertEqual(restored_orig["printed_sheets"], 1)
+        restored_urgent = next(j for j in state["jobs"] if j["id"] == urgent)
+        self.assertEqual(restored_urgent["status"], "printing")
+
+        # 重启后把急件印完，原单仍能自动接回
+        self.print_side(urgent, "back", 1)
+        original_job = self.job(original)
+        self.assertEqual(original_job["status"], "printing")
+        self.assertEqual(original_job["current_sheet"], 2)
+        self.assertEqual(original_job["printed_sheets"], 1)
+
+    def test_nested_insert_after_resume(self):
+        """原单接回后进入新的 resume 段，仍可再次被插单。"""
+        original, urgent = self._two_jobs(orig_pages=8, urgent_pages=2)
+        second = self.finalize(self.make_doc("第二份急件", 2))["id"]
+        self.start(original, "P1")
+        self._insert("P1", urgent)
+        self.print_sheet(urgent, 1)  # 急件完成，原单 resume
+        self.assertEqual(self.job(original)["status"], "printing")
+
+        code, _ = self._insert("P1", second)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.job(original)["status"], "paused")
+        self.assertEqual(self.printer("P1")["job_id"], second)
+        self.print_sheet(second, 1)
+        self.job(original)
+        self.assertEqual(self.job(original)["status"], "printing")
+        self.assertEqual(len([s for s in self.job(original)["segments"] if s["kind"] == "resume"]), 2)
+
+
+class MigrationTests(BaseCase):
+    SCHEMA_V1 = """
+    CREATE TABLE printers (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL UNIQUE
+    );
+    CREATE TABLE documents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft', 'ready')),
+        page_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, finalized_at TEXT
+    );
+    CREATE TABLE document_pages (
+        document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        page_no INTEGER NOT NULL, content TEXT NOT NULL DEFAULT '',
+        added_at TEXT NOT NULL, PRIMARY KEY (document_id, page_no)
+    );
+    CREATE TABLE jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        document_id INTEGER NOT NULL UNIQUE REFERENCES documents(id),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'printing', 'jammed', 'stopped', 'completed')),
+        page_count INTEGER NOT NULL, total_sheets INTEGER NOT NULL,
+        next_sheet INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL, started_at TEXT, completed_at TEXT
+    );
+    CREATE TABLE print_segments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        printer_id TEXT NOT NULL REFERENCES printers(id),
+        kind TEXT NOT NULL CHECK (kind IN ('initial', 'continuation')),
+        start_sheet INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'jammed', 'stopped', 'completed')),
+        continued_from INTEGER UNIQUE REFERENCES print_segments(id),
+        created_at TEXT NOT NULL, ended_at TEXT, note TEXT
+    );
+    CREATE TABLE sheet_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id INTEGER NOT NULL REFERENCES jobs(id),
+        segment_id INTEGER NOT NULL REFERENCES print_segments(id),
+        sheet_no INTEGER NOT NULL, printer_id TEXT NOT NULL REFERENCES printers(id),
+        front_page INTEGER NOT NULL, back_page INTEGER,
+        required_back INTEGER NOT NULL CHECK (required_back IN (0, 1)),
+        front_printed INTEGER NOT NULL DEFAULT 0 CHECK (front_printed IN (0, 1)),
+        back_printed INTEGER NOT NULL DEFAULT 0 CHECK (back_printed IN (0, 1)),
+        status TEXT NOT NULL CHECK (status IN ('in_progress', 'complete', 'scrapped')),
+        scrap_reason TEXT, started_at TEXT NOT NULL,
+        front_printed_at TEXT, back_printed_at TEXT, ended_at TEXT
+    );
+    CREATE UNIQUE INDEX ux_active_printer ON print_segments(printer_id) WHERE status = 'active';
+    CREATE UNIQUE INDEX ux_jammed_printer ON print_segments(printer_id) WHERE status = 'jammed';
+    CREATE UNIQUE INDEX ux_complete_sheet ON sheet_attempts(job_id, sheet_no) WHERE status = 'complete';
+    CREATE UNIQUE INDEX ux_in_progress_attempt ON sheet_attempts(job_id) WHERE status = 'in_progress';
+    CREATE INDEX ix_segments_job ON print_segments(job_id);
+    CREATE INDEX ix_attempts_job ON sheet_attempts(job_id);
+    CREATE INDEX ix_attempts_segment ON sheet_attempts(segment_id);
+    """
+
+    def test_v1_database_migrates_and_keeps_progress(self):
+        import glob
+        import sqlite3
+        from printroom import db as dbmod
+
+        # 拆掉 setUp 建出的 v2 库与服务，手工铺一份 v1 结构的旧库
+        self.srv.close()
+        for path in glob.glob(self.db_path + "*"):
+            os.remove(path)
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(self.SCHEMA_V1)
+        conn.executemany(
+            "INSERT INTO printers(id, name, position) VALUES (?, ?, ?)",
+            [("P1", "一号机", 1), ("P2", "二号机", 2)],
+        )
+        conn.execute(
+            "INSERT INTO documents(id, title, status, page_count, created_at) "
+            "VALUES (1, '旧库作业', 'ready', 4, '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO jobs(id, document_id, status, page_count, total_sheets, next_sheet, created_at) "
+            "VALUES (1, 1, 'printing', 4, 2, 1, '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO print_segments(id, job_id, printer_id, kind, start_sheet, status, created_at) "
+            "VALUES (1, 1, 'P1', 'initial', 1, 'active', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO sheet_attempts(job_id, segment_id, sheet_no, printer_id, front_page, back_page, "
+            "required_back, status, started_at) VALUES (1, 1, 1, 'P1', 1, 2, 1, 'in_progress', '2026-01-01T00:00:00+00:00')"
+        )
+        conn.commit()
+        conn.close()
+
+        # 重新以新版代码打开：触发 v1 → v2 迁移
+        self.srv.close()
+        self.srv = ServerFixture(self.db_path)
+
+        state = self.state()
+        self.assertEqual(len(state["jobs"]), 1)
+        job = state["jobs"][0]
+        self.assertEqual(job["title"], "旧库作业")
+        self.assertEqual(job["status"], "printing")
+        self.assertEqual(self.printer("P1")["job_id"], 1)
+
+        # 迁移后新功能可用：建一份急件并插单
+        urgent = self.finalize(self.make_doc("新急件", 2))["id"]
+        code, _ = self.srv.post("/api/printers/P1/insert", {"urgent_job_id": urgent})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.job(1)["status"], "paused")
+        self.assertEqual(self.printer("P1")["mode"], "urgent")
+
+
 class ServiceDirectTests(unittest.TestCase):
     """直接调用领域层，验证幂等与校验（绕过 HTTP）。"""
 

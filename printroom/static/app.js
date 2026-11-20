@@ -7,6 +7,7 @@ const STATUS_TEXT = {
   ready: "已入队",
   queued: "排队中",
   printing: "打印中",
+  paused: "插单暂停",
   jammed: "卡纸待停稳",
   stopped: "已停稳待换机",
   completed: "已完成",
@@ -16,6 +17,8 @@ const STATUS_TEXT = {
   in_progress: "出纸中",
   initial: "初始派单",
   continuation: "换机续单",
+  urgent: "急件占机",
+  resume: "插单续印",
 };
 
 function el(tag, props = {}, ...children) {
@@ -220,10 +223,11 @@ function renderPrinters() {
   for (const printer of printers) {
     const panel = el("div", { class: "printer" });
     const activeJob = printer.job_id ? jobs.find((j) => j.id === printer.job_id) : null;
+    const isUrgent = printer.mode === "urgent";
     panel.append(el("div", { class: "head" },
       el("span", { class: "name", text: printer.name }),
       badge(printer.state === "idle" ? "queued" : (printer.state === "printing" ? "active" : "jammed"),
-        printer.state === "idle" ? "空闲" : (printer.state === "printing" ? "打印中" : "卡纸待停稳")),
+        printer.state === "idle" ? "空闲" : (printer.state === "printing" ? (isUrgent ? "急件占机中" : "打印中") : "卡纸待停稳")),
     ));
 
     if (printer.state === "idle") {
@@ -242,7 +246,7 @@ function renderPrinters() {
       }
     } else if (printer.state === "printing" && activeJob) {
       panel.append(
-        el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》 · 第 ${printer.next_sheet}/${printer.total_sheets} 张` }),
+        el("div", { class: "body", text: `${isUrgent ? "急件" : ""}#${printer.job_id} 《${printer.job_title}》 · 第 ${printer.next_sheet}/${printer.total_sheets} 张` }),
         attemptLine(printer.attempt),
         el("div", { class: "actions" },
           el("button", { class: "small", type: "button", text: "出正面",
@@ -255,14 +259,54 @@ function renderPrinters() {
             onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/jam`), "已报告卡纸，等待原机停稳") }),
         ),
       );
+
+      if (isUrgent) {
+        panel.append(el("p", { class: "hint urgent-hint", text: "急件占机期间不能再插单；急件印完或卡纸停稳后，机台自动交还原单续印。" }));
+      } else {
+        const queued = jobs.filter((j) => j.status === "queued");
+        const frontOut = !printer.attempt || printer.attempt.front_printed;
+        if (queued.length) {
+          const select = el("select", { class: "small" });
+          for (const job of queued) {
+            select.append(el("option", { value: job.id, text: `#${job.id} 《${job.title}》 ${job.page_count} 页` }));
+          }
+          panel.append(el("div", { class: "insert-box" },
+            el("div", { class: "insert-title", text: "插单（急件优先）" }),
+            el("div", { class: "actions" },
+              select,
+              el("button", { class: "small urgent-btn", type: "button", text: "插单",
+                disabled: frontOut ? "" : null,
+                title: frontOut ? "原单当前张已出正面，先印完这张" : "",
+                onclick: () => act(
+                  () => api("POST", `/api/printers/${printer.id}/insert`, { urgent_job_id: Number(select.value) }),
+                  "插单成功：原单已暂停，急件占机") }),
+            ),
+            el("p", { class: "hint", text: frontOut
+              ? "原单当前张已出正面，需先印完这张才能插单。"
+              : "仅在当前张未出正面时可插单；原单暂停与急件占机同时生效。" }),
+          ));
+        } else {
+          panel.append(el("p", { class: "hint", text: "队列中没有排队作业，暂无可插的急件。" }));
+        }
+      }
     } else if (printer.state === "jammed" && activeJob) {
       panel.append(
         el("div", { class: "body", text: `#${printer.job_id} 《${printer.job_title}》卡纸，半张已作废。` }),
         el("div", { class: "actions" },
           el("button", { class: "danger small", type: "button", text: "确认原机停稳",
-            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/stop`), "已确认停稳，可换机续印") }),
+            onclick: () => act(() => api("POST", `/api/jobs/${printer.job_id}/stop`),
+              isUrgent ? "急件已停稳，机台交还原单续印" : "已确认停稳，可换机续印") }),
         ),
       );
+    }
+
+    if (printer.paused_job) {
+      const p = printer.paused_job;
+      panel.append(el("div", { class: "paused-box" },
+        el("div", { class: "insert-title", text: "暂停的原单" }),
+        el("div", { class: "body", text: `#${p.job_id} 《${p.title}》 · 已完整出纸 ${p.printed_sheets} 张 · 从第 ${p.next_sheet}/${p.total_sheets} 张续印` }),
+        el("p", { class: "hint", text: "急件印完或卡纸确认停稳后，机台自动交回，从首张未出纸处续印，已完成纸张保留。" }),
+      ));
     }
     wrap.append(panel);
   }
@@ -292,7 +336,7 @@ function renderJobs() {
     for (const seg of job.segments) {
       segments.append(el("div", { class: `segment ${seg.status}` },
         el("div", { class: "seg-line" },
-          el("b", { text: seg.kind === "initial" ? "初始派单" : "换机续单" }),
+          el("b", { text: STATUS_TEXT[seg.kind] || seg.kind }),
           el("span", { text: `${seg.printer_name} · 从第 ${seg.start_sheet} 张起` }),
           badge(seg.status),
           seg.note ? el("span", { class: "muted", text: seg.note }) : null,
@@ -318,6 +362,7 @@ function renderJobs() {
         ),
       ) : null,
       el("div", { class: "actions" },
+        job.status === "paused" ? el("span", { class: "muted", text: "急件占机暂停中，机台会在急件结束后自动交回，从首张未出纸处续印。" }) : null,
         job.status === "stopped" ? el("button", { class: "small", type: "button", text: "换机派续单",
           onclick: () => act(() => api("POST", `/api/jobs/${job.id}/switch`, {}), "已派续单") }) : null,
         job.status === "jammed" ? el("span", { class: "muted", text: "原机停稳前不能派续单。" }) : null,

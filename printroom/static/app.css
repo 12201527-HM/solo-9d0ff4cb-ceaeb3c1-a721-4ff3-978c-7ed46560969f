@@ -179,8 +179,23 @@ select {
 .segment.active { border-left-color: var(--accent); }
 .segment.jammed { border-left-color: var(--warn); background: var(--warn-bg); }
 .segment.stopped { border-left-color: var(--danger); background: var(--danger-bg); }
+.segment.paused { border-left-color: #6b5d9e; background: #efecf7; }
 .segment .seg-line { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
 .segment .seg-line b { font-weight: 700; }
+
+.badge.paused { background: #efecf7; color: #4f4380; }
+
+.insert-box, .paused-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px dashed #b9a9e0;
+  border-radius: 8px;
+  background: #f7f4fd;
+}
+.paused-box { border-color: var(--line); background: #f6f3ec; }
+.insert-title { font-weight: 700; font-size: 13px; margin-bottom: 4px; }
+button.urgent-btn { background: #6b46a8; }
+.urgent-hint { color: #6b46a8; }
 
 .badge {
   display: inline-block;

@@ -107,6 +107,44 @@ def main() -> int:
         _, job = call(base, "GET", f"/api/jobs/{job2}")
         print(f"  作业状态 {job['status']}，完整出纸 {job['printed_sheets']}/{job['total_sheets']} 张")
 
+        show("试跑三：急件插单 → 印完自动接回 → 再插单 → 卡纸停稳接回")
+        long_job = make_job("长单演示", 8)
+        urgent_one = make_job("急件甲", 2)
+        urgent_two = make_job("急件乙", 4)
+        post(f"/api/jobs/{long_job}/start", {"printer_id": "P1"})
+        sheet(long_job, 1)
+        print("  长单第 1 张已完整出纸，第 2 张尚未出正面")
+        code, _ = post(f"/api/printers/P1/insert", {"urgent_job_id": urgent_one})
+        print(f"  插单急件甲 -> {code}（200 成功，原单暂停、急件占机同时生效）")
+        _, job = call(base, "GET", f"/api/jobs/{long_job}")
+        print(f"  长单状态 {job['status']}，已完成 {job['printed_sheets']} 张，待续张号 {job['current_sheet']}")
+
+        # 已出正面后插单应被拒，且两单不变
+        post(f"/api/jobs/{urgent_one}/print", {"side": "front", "sheet_no": 1})
+        code, body = post(f"/api/printers/P1/insert", {"urgent_job_id": urgent_two})
+        print(f"  急件占机时再插单 -> {code} {body.get('code')}（应被拒绝）")
+        post(f"/api/jobs/{urgent_one}/print", {"side": "back", "sheet_no": 1})
+        _, job = call(base, "GET", f"/api/jobs/{long_job}")
+        print(f"  急件甲印完，长单自动接回：状态 {job['status']}，从第 {job['current_sheet']} 张续印，已完成纸张保留 {job['printed_sheets']} 张")
+
+        # 接回后再次插单，急件乙卡纸，停稳后机台交回，急件乙自己换机
+        code, _ = post(f"/api/printers/P1/insert", {"urgent_job_id": urgent_two})
+        print(f"  再次插单急件乙 -> {code}")
+        post(f"/api/jobs/{urgent_two}/print", {"side": "front", "sheet_no": 1})
+        post(f"/api/jobs/{urgent_two}/jam")
+        post(f"/api/jobs/{urgent_two}/stop")
+        _, long_state = call(base, "GET", f"/api/jobs/{long_job}")
+        _, urgent_state = call(base, "GET", f"/api/jobs/{urgent_two}")
+        print(f"  急件乙卡纸停稳：长单状态 {long_state['status']}（机台直接交回），急件乙状态 {urgent_state['status']}（仍可换机）")
+        post(f"/api/jobs/{urgent_two}/switch", {})
+        print("  急件乙按原流程换机到二号机续印")
+        sheet(urgent_two, 1)
+        sheet(urgent_two, 2)
+        for no in (2, 3, 4):
+            sheet(long_job, no)
+        _, long_state = call(base, "GET", f"/api/jobs/{long_job}")
+        print(f"  长单印完：状态 {long_state['status']}，完整出纸 {long_state['printed_sheets']}/{long_state['total_sheets']} 张")
+
         show("出纸记录（网页“出纸记录”表同源）")
         _, state = call(base, "GET", "/api/state")
         for rec in reversed(state["records"]):

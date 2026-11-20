@@ -164,6 +164,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(service.start_job(dbp, int(m.group(1)), printer))
             return
 
+        m = re.fullmatch(r"/api/printers/(\w+)/insert", path)
+        if m:
+            urgent_id = data.get("urgent_job_id")
+            if isinstance(urgent_id, bool) or not isinstance(urgent_id, (int, str)):
+                raise service.ServiceError("缺少急件作业参数 urgent_job_id", 400, "invalid_field")
+            try:
+                urgent_job_id = int(urgent_id)
+            except ValueError:
+                raise service.ServiceError("urgent_job_id 必须是整数", 400, "invalid_field")
+            self._json(service.insert_urgent_job(dbp, m.group(1), urgent_job_id))
+            return
+
         m = re.fullmatch(r"/api/jobs/(\d+)/print", path)
         if m:
             side = str(data.get("side") or "")
